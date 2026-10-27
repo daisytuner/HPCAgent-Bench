@@ -22,6 +22,7 @@ from hpcagent_bench.categories import Language, Residency, SourceMode
 from hpcagent_bench.columns import FRAMEWORKS
 from hpcagent_bench.emit_bridge import emit_kernel
 from hpcagent_bench.harness.agent import Agent, reference_mpi_source, reference_source
+from hpcagent_bench.harness import docc_bridge
 from hpcagent_bench.harness.envelope import Submission
 from hpcagent_bench.harness.mpi_descriptor import default_requests
 from hpcagent_bench.harness.task import Task
@@ -33,6 +34,7 @@ from hpcagent_bench.translators.numpyto_c.bindings import read_binding
 from hpcagent_bench.vocabulary import Arch
 
 __all__ = [
+    "DoccOptimizer",
     "LibraryOptimizer",
     "NoOpMPIOptimizer",
     "NoOpOptimizer",
@@ -164,6 +166,32 @@ class NoOpMPIOptimizer(Agent):
         # The default 1-D block layout from the kernel's ``mpi:`` block.
         requests = default_requests(spec.mpi, binding, ranks)
         return Submission(language=task.language, source=reference_mpi_source(task), requests=requests)
+
+
+@optimizer
+class DoccOptimizer(LibraryOptimizer):
+    """Compile a kernel's NumPy reference through DOCC and submit the generated C++.
+
+    DOCC runs out of process (:mod:`hpcagent_bench.harness.docc_bridge`); the kernel
+    is traced with symbolic shapes, so one submission is valid at every size.
+    """
+
+    __slots__ = ()
+
+    name = "docc"
+
+    def solve(self, task: Task, prompt: str = "", budget: object | None = None) -> Submission:
+        if task.language is not Language.CPP:
+            raise NotImplementedError(f"{self.name} emits C++ only; got {task.language.text!r}")
+        if task.residency is not Residency.HOST:
+            raise NotImplementedError(f"{self.name} is host-only; got {task.residency.text!r}")
+        source = docc_bridge.generate_source(task.kernel, task.language)
+        # DOCC's translation unit includes <daisy_rtl/daisy_rtl.h> but calls nothing
+        # from it, so the headers are enough and nothing has to be linked.
+        includes = docc_bridge.include_flags()
+        if task.source_mode is SourceMode.RESTRICTED:
+            return Submission(language=task.language, source=source, build=includes)
+        return self._library_submission(task, source, extra_compile=includes)
 
 
 def emit_scops(spec: BenchSpec, work: pathlib.Path) -> pathlib.Path:
