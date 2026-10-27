@@ -13,9 +13,12 @@ generated code plus a thin forwarding function.
 
 from __future__ import annotations
 
+import ast
 import json
+import operator
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -26,6 +29,8 @@ from hpcagent_bench.spec import BenchSpec
 from hpcagent_bench.support.bindings.stubs import gen_call_stub
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from hpcagent_bench.categories import Language
     from hpcagent_bench.support.bindings.contract import Binding
 
@@ -36,8 +41,12 @@ __all__ = [
     "docc_python",
     "emit_metadata",
     "emitter_path",
+    "fixed_parameters",
     "generate_source",
     "include_flags",
+    "resolve_extent",
+    "shape_expression",
+    "trace_environment",
     "trace_sizes",
 ]
 
@@ -56,6 +65,19 @@ C_DTYPE = {
     "int64": "int64_t",
     "int32": "int32_t",
 }
+
+#: Arithmetic a declared extent may use (``2 * R + 1``). Deliberately not ``eval``:
+#: extents are manifest data, and integer arithmetic is all they ever need.
+EXTENT_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+}
+
+#: An identifier inside a declared extent.
+EXTENT_NAME = re.compile(r"[A-Za-z_]\w*")
 
 
 def docc_python() -> str:
@@ -81,12 +103,95 @@ def numpy_module(spec: BenchSpec) -> pathlib.Path:
     return paths.BENCHMARKS / spec.relative_path / f"{spec.module_name}_numpy.py"
 
 
-def trace_sizes(binding: Binding) -> dict[str, int]:
-    """One distinct prime per size symbol (see :data:`TRACE_PRIMES`)."""
+def fixed_parameters(spec: BenchSpec) -> dict[str, int]:
+    """Manifest parameters that every preset pins to the same integer.
+
+    Only these can be baked into the generated code; one the presets disagree on
+    (or that fuzzing varies) is left out, so an extent needing it is declined
+    rather than silently compiled at one preset's value.
+    """
+    candidates: dict[str, int | None] = {}
+    for preset in (spec.parameters or {}).values():
+        for name, value in preset.items():
+            if not isinstance(value, int) or isinstance(value, bool):
+                candidates[name] = None
+            elif name not in candidates:
+                candidates[name] = value
+            elif candidates[name] != value:
+                candidates[name] = None
+    return {name: value for name, value in candidates.items() if value is not None}
+
+
+def trace_environment(spec: BenchSpec, binding: Binding) -> dict[str, int]:
+    """Trace value for every name a declared extent may mention.
+
+    Size symbols get a distinct prime; constants and preset-invariant manifest
+    parameters get their real value, since the generated code bakes them in.
+    """
     symbols = [arg.name for arg in binding.scalars if arg.role == "symbol"]
     if len(symbols) > len(TRACE_PRIMES):
         raise NotImplementedError(f"{len(symbols)} size symbols exceeds the {len(TRACE_PRIMES)} trace primes")
-    return dict(zip(symbols, TRACE_PRIMES, strict=False))
+    environment = dict(zip(symbols, TRACE_PRIMES, strict=False))
+    for name, value in {**fixed_parameters(spec), **dict(binding.constants)}.items():
+        environment.setdefault(name, int(value))
+    return environment
+
+
+def resolve_extent(extent: str, environment: Mapping[str, int]) -> int:
+    """Evaluate a declared extent (``N``, ``9``, ``2 * R + 1``) to its trace value."""
+    try:
+        tree = ast.parse(extent, mode="eval").body
+    except SyntaxError:
+        raise NotImplementedError(f"cannot parse extent {extent!r}") from None
+
+    def evaluate(node: ast.expr) -> int:
+        if isinstance(node, ast.Constant) and isinstance(node.value, int):
+            return node.value
+        if isinstance(node, ast.Name):
+            if node.id not in environment:
+                raise NotImplementedError(f"extent {extent!r} needs {node.id!r}, which no preset pins")
+            return environment[node.id]
+        if isinstance(node, ast.BinOp) and type(node.op) in EXTENT_OPS:
+            return EXTENT_OPS[type(node.op)](evaluate(node.left), evaluate(node.right))
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return -evaluate(node.operand)
+        raise NotImplementedError(f"unsupported extent expression {extent!r}")
+
+    return evaluate(tree)
+
+
+def trace_sizes(spec: BenchSpec, binding: Binding) -> dict[str, int]:
+    """Trace value for every name and every declared extent of the kernel."""
+    environment = trace_environment(spec, binding)
+    extents = {extent: resolve_extent(extent, environment) for arg in binding.pointers for extent in (arg.shape or ())}
+    seen: dict[int, str] = {}
+    for extent, value in extents.items():
+        if value in seen:
+            raise NotImplementedError(
+                f"extents {seen[value]!r} and {extent!r} both trace to {value}; DOCC keys its "
+                "shape symbols by value and would bake that accidental equality into the code"
+            )
+        seen[value] = extent
+    return {**environment, **extents}
+
+
+def shape_expression(extent: str, binding: Binding, environment: Mapping[str, int]) -> str:
+    """A declared extent rewritten as C++ that is valid in the ABI's scope.
+
+    Names the ABI passes stay symbolic; the rest are pinned values, so they are
+    substituted -- the generated code could not refer to them otherwise.
+    """
+    abi = {arg.name for arg in binding.args}
+
+    def substitute(match: re.Match[str]) -> str:
+        name = match.group(0)
+        if name in abi:
+            return name
+        if name in environment:
+            return str(environment[name])
+        raise NotImplementedError(f"extent {extent!r} needs {name!r}, which the ABI does not pass")
+
+    return EXTENT_NAME.sub(substitute, extent)
 
 
 def emit_metadata(spec: BenchSpec, binding: Binding, dtype: str = "float64") -> dict:
@@ -105,7 +210,7 @@ def emit_metadata(spec: BenchSpec, binding: Binding, dtype: str = "float64") -> 
             "--entry",
             spec.func_name,
             "--sizes",
-            json.dumps(trace_sizes(binding)),
+            json.dumps(trace_sizes(spec, binding)),
             "--pointers",
             json.dumps(pointers),
             "--scalars",
@@ -132,11 +237,12 @@ def build_shim(binding: Binding, meta: dict, language: Language) -> str:
 
     pointers = {arg.name: arg for arg in binding.pointers}
     symbol_bindings = meta["symbol_bindings"]
+    environment = meta["trace_sizes"]
 
     call_args = []
     for name in meta["arguments"]:
         if name in symbol_bindings:
-            call_args.append(symbol_bindings[name])
+            call_args.append(shape_expression(symbol_bindings[name], binding, environment))
         elif name in pointers and pointers[name].is_const:
             # DOCC's entry takes every pointer mutable; the ABI marks inputs const.
             call_args.append(f"const_cast<{C_DTYPE[pointers[name].dtype]} *>({name})")
