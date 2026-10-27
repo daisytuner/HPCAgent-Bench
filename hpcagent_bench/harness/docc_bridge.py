@@ -1,0 +1,185 @@
+"""Generate a C++ submission by tracing a kernel's NumPy reference through DOCC.
+
+DOCC and HPCAgent-Bench pin different torch builds, so DOCC never runs in this
+interpreter: :func:`emit_metadata` drives ``adapters/docc/docc_emit.py`` under
+DOCC's own Python and reads back the generated translation unit plus the metadata
+needed to call it.
+
+DOCC's entry takes its arguments in the NumPy kernel's parameter order followed by
+one ``int64_t`` per distinct array extent; the C-ABI orders them differently and
+adds a workspace pair. :func:`build_shim` bridges the two, so the submission is the
+generated code plus a thin forwarding function.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+from typing import TYPE_CHECKING
+
+from hpcagent_bench import paths
+from hpcagent_bench.spec import BenchSpec
+from hpcagent_bench.support.bindings.stubs import gen_call_stub
+
+if TYPE_CHECKING:
+    from hpcagent_bench.categories import Language
+    from hpcagent_bench.support.bindings.contract import Binding
+
+__all__ = [
+    "C_DTYPE",
+    "DOCC_PYTHON_ENV",
+    "build_shim",
+    "docc_python",
+    "emit_metadata",
+    "emitter_path",
+    "generate_source",
+    "include_flags",
+    "trace_sizes",
+]
+
+#: Interpreter that can import ``docc``; the adapter has no other way to find it.
+DOCC_PYTHON_ENV = "HPCAGENT_BENCH_DOCC_PYTHON"
+
+#: Distinct primes, so no two extents share a value at trace time. DOCC keys its
+#: shape symbols by value, so equal extents would collapse into one symbol and bake
+#: that equality into the generated code.
+TRACE_PRIMES = (37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83)
+
+#: Binding dtype spelling -> the C spelling DOCC emits for it.
+C_DTYPE = {
+    "float64": "double",
+    "float32": "float",
+    "int64": "int64_t",
+    "int32": "int32_t",
+}
+
+
+def docc_python() -> str:
+    """The interpreter to run the emitter with, from the environment."""
+    interpreter = os.environ.get(DOCC_PYTHON_ENV)
+    if not interpreter:
+        raise NotImplementedError(
+            f"set {DOCC_PYTHON_ENV} to a python that can import 'docc' "
+            "(DOCC cannot share this environment: the two pin different torch builds)"
+        )
+    if not pathlib.Path(interpreter).exists():
+        raise NotImplementedError(f"{DOCC_PYTHON_ENV}={interpreter!r} does not exist")
+    return interpreter
+
+
+def emitter_path() -> pathlib.Path:
+    """Location of the out-of-tree emitter script."""
+    return paths.ROOT / "adapters" / "docc" / "docc_emit.py"
+
+
+def numpy_module(spec: BenchSpec) -> pathlib.Path:
+    """The kernel's canonical NumPy reference."""
+    return paths.BENCHMARKS / spec.relative_path / f"{spec.module_name}_numpy.py"
+
+
+def trace_sizes(binding: Binding) -> dict[str, int]:
+    """One distinct prime per size symbol (see :data:`TRACE_PRIMES`)."""
+    symbols = [arg.name for arg in binding.scalars if arg.role == "symbol"]
+    if len(symbols) > len(TRACE_PRIMES):
+        raise NotImplementedError(f"{len(symbols)} size symbols exceeds the {len(TRACE_PRIMES)} trace primes")
+    return dict(zip(symbols, TRACE_PRIMES, strict=False))
+
+
+def emit_metadata(spec: BenchSpec, binding: Binding, dtype: str = "float64") -> dict:
+    """Trace the kernel under DOCC and return its C++ and call metadata."""
+    pointers = {arg.name: list(arg.shape or ()) for arg in binding.pointers}
+    # Values never reach the generated code; only shapes and dtypes do.
+    scalars = {arg.name: 1.5 for arg in binding.scalars if arg.role != "symbol"}
+    work = pathlib.Path(tempfile.mkdtemp(prefix=f"docc_{spec.module_name}_"))
+    try:
+        out = work / "emit.json"
+        command = [
+            docc_python(),
+            str(emitter_path()),
+            "--numpy-module",
+            str(numpy_module(spec)),
+            "--sizes",
+            json.dumps(trace_sizes(binding)),
+            "--pointers",
+            json.dumps(pointers),
+            "--scalars",
+            json.dumps(scalars),
+            "--dtype",
+            dtype,
+            "--out",
+            str(out),
+        ]
+        # DOCC wipes DOCC_TMP on every trace, so give it a private one.
+        env = {**os.environ, "DOCC_TMP": str(work / "tmp")}
+        done = subprocess.run(command, capture_output=True, text=True, env=env, check=False)
+        if done.returncode != 0:
+            raise RuntimeError(f"DOCC emit failed:\n{done.stdout[-2000:]}\n{done.stderr[-2000:]}")
+        return json.loads(out.read_text())
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def build_shim(binding: Binding, meta: dict, language: Language) -> str:
+    """A C-ABI function forwarding to DOCC's entry in its own argument order."""
+    stub = gen_call_stub(binding, language)
+    header = stub[stub.index('extern "C"') :].split("{", 1)[0].rstrip() + " {"
+
+    pointers = {arg.name: arg for arg in binding.pointers}
+    symbol_bindings = meta["symbol_bindings"]
+
+    call_args = []
+    for name in meta["arguments"]:
+        if name in symbol_bindings:
+            call_args.append(symbol_bindings[name])
+        elif name in pointers and pointers[name].is_const:
+            # DOCC's entry takes every pointer mutable; the ABI marks inputs const.
+            call_args.append(f"const_cast<{C_DTYPE[pointers[name].dtype]} *>({name})")
+        else:
+            call_args.append(name)
+
+    body = [f"    {meta['entry']}({', '.join(call_args)});"]
+    if "workspace" in header:
+        body.insert(0, "    (void)workspace; (void)workspace_size;")
+    return "\n".join([header, *body, "}", ""])
+
+
+def include_flags() -> list[str]:
+    """``-I`` flags for the RTL headers DOCC's translation unit includes.
+
+    Queried from DOCC rather than guessed, and cached: the path follows its install.
+    """
+    out = subprocess.run(
+        [
+            docc_python(),
+            "-c",
+            (
+                "from docc.sdfg._sdfg import _default_include_paths;"
+                "print('\\n'.join(str(p) for p in _default_include_paths()))"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"could not query DOCC include paths:\n{out.stderr[-2000:]}")
+    return [f"-I{line}" for line in out.stdout.split() if line]
+
+
+def generate_source(kernel: str, language: Language, dtype: str = "float64") -> str:
+    """The full submission: DOCC's translation unit plus the C-ABI shim."""
+    spec = BenchSpec.load(kernel)
+    binding = binding_of(spec)
+    meta = emit_metadata(spec, binding, dtype)
+    return meta["cpp"] + "\n" + build_shim(binding, meta, language)
+
+
+def binding_of(spec: BenchSpec) -> Binding:
+    """The kernel's C-ABI binding (imported lazily to keep this module cheap)."""
+    from hpcagent_bench.support.bindings.contract import binding_from_spec
+
+    return binding_from_spec(spec)
