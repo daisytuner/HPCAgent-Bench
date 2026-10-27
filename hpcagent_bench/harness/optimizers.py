@@ -21,8 +21,8 @@ from hpcagent_bench.polyhedral import ppcg as ppcg_transform
 from hpcagent_bench.categories import Language, Residency, SourceMode
 from hpcagent_bench.columns import FRAMEWORKS
 from hpcagent_bench.emit_bridge import emit_kernel
-from hpcagent_bench.harness.agent import Agent, reference_mpi_source, reference_source
 from hpcagent_bench.harness import docc_bridge
+from hpcagent_bench.harness.agent import Agent, reference_mpi_source, reference_source
 from hpcagent_bench.harness.envelope import Submission
 from hpcagent_bench.harness.mpi_descriptor import default_requests
 from hpcagent_bench.harness.task import Task
@@ -191,7 +191,7 @@ class DoccOptimizer(LibraryOptimizer):
         includes = docc_bridge.include_flags()
         if task.source_mode is SourceMode.RESTRICTED:
             return Submission(language=task.language, source=source, build=includes)
-        return self._library_submission(task, source, extra_compile=includes)
+        return self.library_submission(task, source, extra_compile=includes)
 
 
 def emit_scops(spec: BenchSpec, work: pathlib.Path) -> pathlib.Path:
