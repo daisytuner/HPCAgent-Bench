@@ -102,6 +102,8 @@ def emit_metadata(spec: BenchSpec, binding: Binding, dtype: str = "float64") -> 
             str(emitter_path()),
             "--numpy-module",
             str(numpy_module(spec)),
+            "--entry",
+            spec.func_name,
             "--sizes",
             json.dumps(trace_sizes(binding)),
             "--pointers",

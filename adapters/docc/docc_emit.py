@@ -29,8 +29,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-def load_kernel(module_path: str) -> Callable[..., Any]:
-    """Import ``<kernel>_numpy.py`` directly and return its ``kernel`` function."""
+def load_kernel(module_path: str, entry: str) -> Callable[..., Any]:
+    """Import ``<kernel>_numpy.py`` directly and return its ``entry`` function.
+
+    The entry is named per kernel (``kernel``, ``conv_2d``, ``row_reduce``, ...),
+    so the caller passes the manifest's ``func_name`` rather than guessing.
+    """
     path = Path(module_path)
     spec = importlib.util.spec_from_file_location(path.stem, path)
     if spec is None or spec.loader is None:
@@ -38,9 +42,10 @@ def load_kernel(module_path: str) -> Callable[..., Any]:
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    if not hasattr(module, "kernel"):
-        raise RuntimeError(f"{path} defines no 'kernel' function")
-    return module.kernel
+    function = getattr(module, entry, None)
+    if function is None:
+        raise RuntimeError(f"{path} defines no {entry!r} function")
+    return function
 
 
 def build_inputs(
@@ -95,6 +100,7 @@ def symbol_bindings(
 
 def emit(
     module_path: str,
+    entry: str,
     sizes: dict[str, int],
     pointers: dict[str, list[str]],
     scalars: dict[str, float],
@@ -104,7 +110,7 @@ def emit(
     from docc.python import native
     from docc.sdfg import AnalysisManager
 
-    kernel = load_kernel(module_path)
+    kernel = load_kernel(module_path, entry)
     args, params = build_inputs(kernel, sizes, pointers, scalars, dtype)
 
     program = native(
@@ -134,6 +140,7 @@ def emit(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="docc_emit")
     parser.add_argument("--numpy-module", required=True)
+    parser.add_argument("--entry", required=True, help="the reference's entry function name")
     parser.add_argument("--sizes", required=True, help="JSON {symbol: int}")
     parser.add_argument("--pointers", required=True, help="JSON {name: [symbol, ...]}")
     parser.add_argument("--scalars", required=True, help="JSON {name: value}")
@@ -143,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
 
     result = emit(
         args.numpy_module,
+        args.entry,
         json.loads(args.sizes),
         json.loads(args.pointers),
         json.loads(args.scalars),
