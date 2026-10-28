@@ -53,6 +53,9 @@ __all__ = [
 #: Interpreter that can import ``docc``; the adapter has no other way to find it.
 DOCC_PYTHON_ENV = "HPCAGENT_BENCH_DOCC_PYTHON"
 
+#: Root of the tuned-artifact store: ``<root>/<kernel>/{tuned.sdfg.json,artifact.json}``.
+DOCC_ARTIFACTS_ENV = "HPCAGENT_BENCH_DOCC_ARTIFACTS"
+
 #: Distinct primes, so no two extents share a value at trace time. DOCC keys its
 #: shape symbols by value, so equal extents would collapse into one symbol and bake
 #: that equality into the generated code.
@@ -96,6 +99,15 @@ def docc_python() -> str:
 def emitter_path() -> pathlib.Path:
     """Location of the out-of-tree emitter script."""
     return paths.ROOT / "adapters" / "docc" / "docc_emit.py"
+
+
+def artifact_dir(kernel: str) -> pathlib.Path | None:
+    """The tuned artifact for ``kernel``, or ``None`` when the store has no entry."""
+    root = os.environ.get(DOCC_ARTIFACTS_ENV)
+    if not root:
+        return None
+    candidate = pathlib.Path(root) / kernel.rsplit("/", 1)[-1]
+    return candidate if (candidate / "artifact.json").exists() else None
 
 
 def numpy_module(spec: BenchSpec) -> pathlib.Path:
@@ -194,32 +206,35 @@ def shape_expression(extent: str, binding: Binding, environment: Mapping[str, in
     return EXTENT_NAME.sub(substitute, extent)
 
 
-def emit_metadata(spec: BenchSpec, binding: Binding, dtype: str = "float64") -> dict:
-    """Trace the kernel under DOCC and return its C++ and call metadata."""
+def emit_metadata(spec: BenchSpec, binding: Binding, dtype: str = "float64", tuned: pathlib.Path | None = None) -> dict:
+    """Emit ``spec``'s C++ under DOCC and return it with the call metadata.
+
+    With ``tuned`` the emitter reads an already-tuned SDFG instead of building one; the
+    ABI mapping is unchanged either way.
+    """
     pointers = {arg.name: list(arg.shape or ()) for arg in binding.pointers}
     # Values never reach the generated code; only shapes and dtypes do.
     scalars = {arg.name: 1.5 for arg in binding.scalars if arg.role != "symbol"}
     work = pathlib.Path(tempfile.mkdtemp(prefix=f"docc_{spec.module_name}_"))
     try:
         out = work / "emit.json"
-        command = [
-            docc_python(),
-            str(emitter_path()),
-            "--numpy-module",
-            str(numpy_module(spec)),
-            "--entry",
-            spec.func_name,
-            "--sizes",
-            json.dumps(trace_sizes(spec, binding)),
-            "--pointers",
-            json.dumps(pointers),
-            "--scalars",
-            json.dumps(scalars),
-            "--dtype",
-            dtype,
-            "--out",
-            str(out),
-        ]
+        command = [docc_python(), str(emitter_path()), "--pointers", json.dumps(pointers)]
+        if tuned is not None:
+            command += ["--tuned-artifact", str(tuned)]
+        else:
+            command += [
+                "--numpy-module",
+                str(numpy_module(spec)),
+                "--entry",
+                spec.func_name,
+                "--sizes",
+                json.dumps(trace_sizes(spec, binding)),
+                "--scalars",
+                json.dumps(scalars),
+                "--dtype",
+                dtype,
+            ]
+        command += ["--out", str(out)]
         # DOCC wipes DOCC_TMP on every trace, so give it a private one.
         env = {**os.environ, "DOCC_TMP": str(work / "tmp")}
         done = subprocess.run(command, capture_output=True, text=True, env=env, check=False)
@@ -230,14 +245,13 @@ def emit_metadata(spec: BenchSpec, binding: Binding, dtype: str = "float64") -> 
         shutil.rmtree(work, ignore_errors=True)
 
 
-def build_shim(binding: Binding, meta: dict, language: Language) -> str:
+def build_shim(binding: Binding, meta: dict, language: Language, environment: Mapping[str, int]) -> str:
     """A C-ABI function forwarding to DOCC's entry in its own argument order."""
     stub = gen_call_stub(binding, language)
     header = stub[stub.index('extern "C"') :].split("{", 1)[0].rstrip() + " {"
 
     pointers = {arg.name: arg for arg in binding.pointers}
     symbol_bindings = meta["symbol_bindings"]
-    environment = meta["trace_sizes"]
 
     call_args = []
     for name in meta["arguments"]:
@@ -278,12 +292,21 @@ def include_flags() -> list[str]:
     return [f"-I{line}" for line in out.stdout.split() if line]
 
 
-def generate_source(kernel: str, language: Language, dtype: str = "float64") -> str:
-    """The full submission: DOCC's translation unit plus the C-ABI shim."""
+def generate_source(kernel: str, language: Language, dtype: str = "float64", tuned: bool = False) -> str:
+    """The full submission: DOCC's translation unit plus the C-ABI shim.
+
+    With ``tuned`` a vibetuned artifact is required; absent one the caller would silently
+    get the untuned kernel back, which would look like a tuning result that is not one.
+    """
     spec = BenchSpec.load(kernel)
     binding = binding_of(spec)
-    meta = emit_metadata(spec, binding, dtype)
-    return meta["cpp"] + "\n" + build_shim(binding, meta, language)
+    artifact = artifact_dir(kernel) if tuned else None
+    if tuned and artifact is None:
+        raise NotImplementedError(
+            f"no tuned artifact for {kernel!r} under {DOCC_ARTIFACTS_ENV}={os.environ.get(DOCC_ARTIFACTS_ENV)!r}"
+        )
+    meta = emit_metadata(spec, binding, dtype, tuned=artifact)
+    return meta["cpp"] + "\n" + build_shim(binding, meta, language, trace_sizes(spec, binding))
 
 
 def binding_of(spec: BenchSpec) -> Binding:

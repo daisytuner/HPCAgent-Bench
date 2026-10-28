@@ -137,25 +137,76 @@ def emit(
     }
 
 
+def emit_tuned(artifact_dir: str, pointers: dict[str, list[str]]) -> dict[str, Any]:
+    """Emit from an already-tuned SDFG instead of building one.
+
+    The artifact carries DOCC's trace facts (``params``, ``shape_sources``); the ABI
+    mapping is still done here, so the manifest's extents stay on HPCAgent-Bench's side.
+    """
+    from docc.sdfg import AnalysisManager, StructuredSDFG
+
+    directory = Path(artifact_dir)
+    artifact = json.loads((directory / "artifact.json").read_text())
+    sdfg = StructuredSDFG.from_file(str(directory / "tuned.sdfg.json"))
+
+    arguments = list(sdfg.arguments)
+    if arguments != artifact["arguments"]:
+        raise RuntimeError(
+            f"{directory}: tuned.sdfg.json takes {arguments}, but artifact.json records "
+            f"{artifact['arguments']}; the artifact is stale"
+        )
+
+    loop_analysis = AnalysisManager(sdfg).loop_analysis()
+    return {
+        "cpp": sdfg.to_cpp(),
+        "entry": sdfg.name,
+        "arguments": arguments,
+        "params": artifact["params"],
+        "symbol_bindings": symbol_bindings(
+            [tuple(pair) for pair in artifact["shape_sources"]], artifact["params"], pointers
+        ),
+        "outermost_nests": len(loop_analysis.outermost_loops()),
+        "tuned_nests": artifact.get("tuned_nests", []),
+        "docc_version": artifact.get("docc_version", "unknown"),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="docc_emit")
-    parser.add_argument("--numpy-module", required=True)
-    parser.add_argument("--entry", required=True, help="the reference's entry function name")
-    parser.add_argument("--sizes", required=True, help="JSON {symbol: int}")
+    parser.add_argument("--numpy-module")
+    parser.add_argument("--entry", help="the reference's entry function name")
+    parser.add_argument("--sizes", help="JSON {symbol: int}")
     parser.add_argument("--pointers", required=True, help="JSON {name: [symbol, ...]}")
-    parser.add_argument("--scalars", required=True, help="JSON {name: value}")
+    parser.add_argument("--scalars", help="JSON {name: value}")
     parser.add_argument("--dtype", default="float64")
+    parser.add_argument("--tuned-artifact", help="a tuned artifact directory; skips tracing")
     parser.add_argument("--out", required=True, help="where to write the result JSON")
     args = parser.parse_args(argv)
 
-    result = emit(
-        args.numpy_module,
-        args.entry,
-        json.loads(args.sizes),
-        json.loads(args.pointers),
-        json.loads(args.scalars),
-        args.dtype,
-    )
+    pointers = json.loads(args.pointers)
+    if args.tuned_artifact:
+        result = emit_tuned(args.tuned_artifact, pointers)
+    else:
+        missing = [
+            name
+            for name, value in (
+                ("--numpy-module", args.numpy_module),
+                ("--entry", args.entry),
+                ("--sizes", args.sizes),
+                ("--scalars", args.scalars),
+            )
+            if value is None
+        ]
+        if missing:
+            parser.error(f"{', '.join(missing)} are required without --tuned-artifact")
+        result = emit(
+            args.numpy_module,
+            args.entry,
+            json.loads(args.sizes),
+            pointers,
+            json.loads(args.scalars),
+            args.dtype,
+        )
     Path(args.out).write_text(json.dumps(result))
     return 0
 

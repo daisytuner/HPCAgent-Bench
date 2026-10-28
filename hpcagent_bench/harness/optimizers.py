@@ -35,6 +35,7 @@ from hpcagent_bench.vocabulary import Arch
 
 __all__ = [
     "DoccOptimizer",
+    "DoccTunedOptimizer",
     "LibraryOptimizer",
     "NoOpMPIOptimizer",
     "NoOpOptimizer",
@@ -180,18 +181,35 @@ class DoccOptimizer(LibraryOptimizer):
 
     name = "docc"
 
+    #: Whether to emit from a vibetuned artifact instead of a fresh trace.
+    tuned = False
+
     def solve(self, task: Task, prompt: str = "", budget: object | None = None) -> Submission:
         if task.language is not Language.CPP:
             raise NotImplementedError(f"{self.name} emits C++ only; got {task.language.text!r}")
         if task.residency is not Residency.HOST:
             raise NotImplementedError(f"{self.name} is host-only; got {task.residency.text!r}")
-        source = docc_bridge.generate_source(task.kernel, task.language)
+        source = docc_bridge.generate_source(task.kernel, task.language, tuned=self.tuned)
         # DOCC's translation unit includes <daisy_rtl/daisy_rtl.h> but calls nothing
         # from it, so the headers are enough and nothing has to be linked.
         includes = docc_bridge.include_flags()
         if task.source_mode is SourceMode.RESTRICTED:
             return Submission(language=task.language, source=source, build=includes)
         return self.library_submission(task, source, extra_compile=includes)
+
+
+@optimizer
+class DoccTunedOptimizer(DoccOptimizer):
+    """Submit a kernel's vibetuned DOCC artifact; declines a kernel that has none.
+
+    The untuned :class:`DoccOptimizer` stays the control, so a sweep can attribute any
+    difference to the tuning rather than to DOCC itself.
+    """
+
+    __slots__ = ()
+
+    name = "docc-tuned"
+    tuned = True
 
 
 def emit_scops(spec: BenchSpec, work: pathlib.Path) -> pathlib.Path:
